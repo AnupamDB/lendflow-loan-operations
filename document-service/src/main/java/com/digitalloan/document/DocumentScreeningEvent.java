@@ -1,5 +1,9 @@
 package com.digitalloan.document;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
@@ -14,6 +18,13 @@ import java.util.UUID;
 @Entity
 @Table(name = "document_screening_events")
 public class DocumentScreeningEvent {
+    public static final String MODE_HOSTED_REDACTED = "HOSTED_REDACTED";
+    public static final String MODE_LOCAL_RULES = "LOCAL_RULES";
+    private static final ObjectMapper JSON = new ObjectMapper();
+
+    /** A single flag with the rows or values that triggered it. Produced locally; never by a hosted model. */
+    public record EvidenceDetail(String code, String severity, List<Integer> pages, String message) {}
+
     @Id
     private UUID id;
     @Column(nullable = false)
@@ -54,6 +65,10 @@ public class DocumentScreeningEvent {
     private int totalPages;
     @Column(nullable = false)
     private Instant createdAt;
+    @Column(length = 30)
+    private String analysisMode;
+    @Column(length = 16000)
+    private String evidenceDetails;
 
     protected DocumentScreeningEvent() {}
 
@@ -71,8 +86,18 @@ public class DocumentScreeningEvent {
         boolean suspicious,
         String severity,
         List<String> findingCodes,
-        List<Integer> evidencePages
+        List<Integer> evidencePages,
+        String analysisMode,
+        List<EvidenceDetail> evidenceDetails
     ) {
+        this.analysisMode = analysisMode;
+        try {
+            this.evidenceDetails = evidenceDetails == null || evidenceDetails.isEmpty()
+                ? null
+                : JSON.writeValueAsString(evidenceDetails);
+        } catch (JsonProcessingException exception) {
+            throw new IllegalArgumentException("Evidence details could not be stored", exception);
+        }
         this.documentId = documentId;
         this.provider = provider;
         this.modelId = modelId;
@@ -111,6 +136,24 @@ public class DocumentScreeningEvent {
         return evidencePages == null || evidencePages.isBlank()
             ? List.of()
             : Arrays.stream(evidencePages.split(",")).map(Integer::parseInt).toList();
+    }
+    public String getAnalysisMode() { return analysisMode == null ? MODE_HOSTED_REDACTED : analysisMode; }
+    @JsonIgnore
+    public boolean isLocalRules() { return MODE_LOCAL_RULES.equals(analysisMode); }
+    public List<EvidenceDetail> getEvidenceDetails() {
+        if (evidenceDetails == null || evidenceDetails.isBlank()) return List.of();
+        try {
+            return JSON.readValue(evidenceDetails, new TypeReference<List<EvidenceDetail>>() {});
+        } catch (JsonProcessingException exception) {
+            return List.of();
+        }
+    }
+    /** A newer run of the same checks replaces a result nobody has reviewed yet. */
+    public void supersede() {
+        if ("PENDING".equals(getEmployeeReviewStatus())) {
+            this.employeeReviewStatus = "SUPERSEDED";
+            this.employeeReviewedAt = Instant.now();
+        }
     }
     public String getEmployeeReviewStatus() { return employeeReviewStatus == null ? "PENDING" : employeeReviewStatus; }
     public String getEmployeeReviewNote() { return employeeReviewNote; }
