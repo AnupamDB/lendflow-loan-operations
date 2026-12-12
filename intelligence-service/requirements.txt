@@ -2,7 +2,6 @@ fastapi==0.115.5
 uvicorn[standard]==0.32.1
 pydantic==2.10.2
 httpx==0.28.1
-groq==1.7.0
 PyMuPDF==1.26.5
 python-dotenv==1.2.4
 rapidocr_onnxruntime==1.4.4

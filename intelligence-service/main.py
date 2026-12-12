@@ -7,19 +7,13 @@ from typing import Literal
 from uuid import UUID
 
 import fitz
-import groq
 import httpx
 import numpy as np
 from dotenv import load_dotenv
-from collections import OrderedDict
-
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from rapidocr_onnxruntime import RapidOCR
-from starlette.concurrency import run_in_threadpool
-
-import financial_checks
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
@@ -31,19 +25,17 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-# Must be a Groq vision model; qwen/qwen3.8-27b accepts up to 3 images per request.
-GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
+HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
+HF_MODEL = os.getenv("HF_MODEL", "Qwen/Qwen3-VL-8B-Instruct:featherless").strip()
+HF_CHAT_COMPLETIONS_URL = os.getenv(
+    "HF_CHAT_COMPLETIONS_URL", "https://router.huggingface.co/v1/chat/completions"
+)
 DOCUMENT_SERVICE_URL = os.getenv("DOCUMENT_SERVICE_URL", "http://localhost:8082").rstrip("/")
 MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
-MAX_SCREENING_PAGES = 3  # Groq vision models accept at most 3 images per request.
+MAX_SCREENING_PAGES = 5
 MAX_RENDERED_IMAGE_DIMENSION = 1600
-GROQ_PROVIDER = "Groq"
+HF_PROVIDER = "Hugging Face Inference Providers / Featherless AI"
 OCR_ENGINE: RapidOCR | None = None
-
-
-def get_groq_client() -> groq.AsyncGroq:
-    return groq.AsyncGroq(api_key=GROQ_API_KEY, timeout=90.0, max_retries=1)
 
 
 class AssessmentInput(BaseModel):
@@ -217,7 +209,7 @@ def redact_financial_words(words: list[tuple]) -> list[tuple[float, float, float
 def render_redacted_financial_pages(file_bytes: bytes, file_name: str) -> tuple[list[tuple[str, bytes]], int]:
     extension = file_name.lower().rsplit(".", 1)[-1] if "." in file_name else ""
     if extension not in ("pdf", "png", "jpg", "jpeg"):
-        raise HTTPException(status_code=415, detail="Hosted screening supports valid PDF, PNG, and JPEG documents only.")
+        raise HTTPException(status_code=415, detail="Qwen screening supports valid PDF, PNG, and JPEG documents only.")
     if extension == "pdf" and not file_bytes.startswith(b"%PDF-"):
         raise HTTPException(status_code=415, detail="The uploaded file is not a valid PDF.")
     if extension == "png" and not file_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -233,7 +225,7 @@ def render_redacted_financial_pages(file_bytes: bytes, file_name: str) -> tuple[
             if total_pages > MAX_SCREENING_PAGES:
                 raise HTTPException(
                     status_code=422,
-                    detail=f"Hosted screening is limited to {MAX_SCREENING_PAGES} pages. This file was not sent; use manual review.",
+                    detail=f"Qwen screening is limited to {MAX_SCREENING_PAGES} pages. This file was not sent; use manual review.",
                 )
             redacted_pages = []
             for page in document:
@@ -272,22 +264,22 @@ def health():
 
 @app.get("/api/intelligence/document-screening/status")
 def document_screening_status():
-    configured = bool(GROQ_API_KEY and GROQ_MODEL)
+    configured = bool(HF_TOKEN and HF_MODEL and HF_CHAT_COMPLETIONS_URL)
     redaction_ready, redaction_error = get_local_ocr_status()
     if configured:
         message = (
-            f"{GROQ_MODEL} is configured through {GROQ_PROVIDER}. Only locally reconstructed pages containing OCR-recognized "
+            f"{HF_MODEL} is configured through {HF_PROVIDER}. Only locally reconstructed pages containing OCR-recognized "
             "financial labels, dates, and short amounts are sent; other OCR tokens and original page pixels are excluded. "
             "OCR can make mistakes, so use manual review whenever redaction is uncertain."
         )
     else:
-        message = "Set GROQ_API_KEY on the intelligence service to enable hosted screening."
+        message = "Set HF_TOKEN on the intelligence service to enable hosted Qwen screening."
     if not redaction_ready:
         message += f" Safe screening is unavailable: {redaction_error}"
     return {
         "configured": configured and redaction_ready,
-        "provider": GROQ_PROVIDER,
-        "model": GROQ_MODEL,
+        "provider": HF_PROVIDER,
+        "model": HF_MODEL,
         "policy": "AI_HITL_LOCALLY_REDACTED_FINANCIAL_DOCUMENTS",
         "piiHandling": "LOCAL_OCR_WHITELIST_REDACTION",
         "redactionReady": redaction_ready,
@@ -297,8 +289,8 @@ def document_screening_status():
 
 @app.post("/api/intelligence/documents/{document_id}/screen")
 async def screen_document(document_id: UUID):
-    if not GROQ_API_KEY:
-        raise HTTPException(status_code=503, detail="Hosted screening is not configured. Continue with manual/private review.")
+    if not HF_TOKEN:
+        raise HTTPException(status_code=503, detail="Qwen screening is not configured. Continue with manual/private review.")
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(90.0)) as client:
         try:
@@ -357,32 +349,33 @@ async def screen_document(document_id: UUID):
                 "image_url": {"url": f"data:{mime_type};base64,{image_data}"},
             })
 
+        request_body = {
+            "model": HF_MODEL,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "You assist a bank employee with human-reviewed document triage. Return only the requested JSON fields and codes; never decide a loan.",
+                },
+                {"role": "user", "content": user_content},
+            ],
+            "max_tokens": 220,
+            "temperature": 0,
+        }
         try:
-            async with get_groq_client() as groq_client:
-                completion = await groq_client.chat.completions.create(
-                    model=GROQ_MODEL,
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": "You assist a bank employee with human-reviewed document triage. Return only the requested JSON fields and codes; never decide a loan.",
-                        },
-                        {"role": "user", "content": user_content},
-                    ],
-                    max_completion_tokens=220,
-                    temperature=0,
-                    response_format={"type": "json_object"},
-                    # Reasoning tokens are unnecessary for a fixed code list and would add free text.
-                    reasoning_effort="none",
-                )
-        except groq.APIStatusError as error:
+            model_response = await client.post(
+                HF_CHAT_COMPLETIONS_URL,
+                headers={"Authorization": f"Bearer {HF_TOKEN}", "Content-Type": "application/json"},
+                json=request_body,
+            )
+        except httpx.RequestError as error:
+            raise HTTPException(status_code=502, detail="The hosted Qwen provider could not be reached.") from error
+        if model_response.status_code < 200 or model_response.status_code >= 300:
             raise HTTPException(
                 status_code=502,
-                detail=f"Groq returned HTTP {error.status_code}. No screening result was recorded.",
-            ) from error
-        except groq.APIConnectionError as error:
-            raise HTTPException(status_code=502, detail="Groq could not be reached. No screening result was recorded.") from error
+                detail=f"The hosted Qwen provider returned HTTP {model_response.status_code}. No screening result was recorded.",
+            )
         try:
-            raw_output = completion.choices[0].message.content
+            raw_output = model_response.json()["choices"][0]["message"]["content"]
             if not isinstance(raw_output, str) or len(raw_output) > 2000:
                 raise ValueError("Invalid response content")
             if raw_output.strip().startswith("```"):
@@ -392,15 +385,15 @@ async def screen_document(document_id: UUID):
             screening_output = QwenFinancialAnalysis.model_validate(json.loads(raw_output))
             if any(page < 1 or page > total_pages for page in screening_output.evidence_pages):
                 raise ValueError("Evidence page is outside the document")
-        except (AttributeError, KeyError, IndexError, TypeError, ValueError, ValidationError) as error:
+        except (KeyError, IndexError, TypeError, ValueError, ValidationError) as error:
             raise HTTPException(
                 status_code=502,
-                detail="The hosted model returned an invalid screening response. No screening result was recorded.",
+                detail="Qwen returned an invalid screening response. No screening result was recorded.",
             ) from error
 
         result_payload = {
-            "provider": GROQ_PROVIDER,
-            "modelId": GROQ_MODEL,
+            "provider": HF_PROVIDER,
+            "modelId": HF_MODEL,
             "redactionApplied": True,
             "suspicious": screening_output.suspicious,
             "severity": screening_output.severity,
@@ -423,133 +416,6 @@ async def screen_document(document_id: UUID):
         if audit_response.status_code != 201:
             raise HTTPException(status_code=502, detail="The screening completed, but its audit record could not be saved.")
         return audit_response.json()
-
-
-PREVIEW_WIDTH_PX = 1400
-MAX_PREVIEW_PAGES = 100
-_preview_cache: "OrderedDict[UUID, tuple[str, bytes]]" = OrderedDict()
-
-
-async def load_document_for_preview(document_id: UUID) -> tuple[str, bytes]:
-    """Fetch a document once and keep a few recent ones in memory so page images load quickly."""
-    if document_id in _preview_cache:
-        _preview_cache.move_to_end(document_id)
-        return _preview_cache[document_id]
-    async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
-        try:
-            metadata = await client.get(f"{DOCUMENT_SERVICE_URL}/api/documents/{document_id}")
-            if metadata.status_code == 404:
-                raise HTTPException(status_code=404, detail="Document not found.")
-            content = await client.get(f"{DOCUMENT_SERVICE_URL}/api/documents/{document_id}/content")
-        except httpx.RequestError as error:
-            raise HTTPException(status_code=502, detail="The document service is unavailable.") from error
-    if metadata.status_code != 200 or content.status_code != 200:
-        raise HTTPException(status_code=502, detail="Unable to load the document for preview.")
-    entry = (metadata.json().get("fileName", ""), content.content)
-    _preview_cache[document_id] = entry
-    while len(_preview_cache) > 8:
-        _preview_cache.popitem(last=False)
-    return entry
-
-
-def _page_count(file_name: str, file_bytes: bytes) -> int:
-    try:
-        with financial_checks.open_document(file_bytes, file_name) as document:
-            return min(len(document), MAX_PREVIEW_PAGES)
-    except ValueError as error:
-        raise HTTPException(status_code=415, detail=str(error)) from error
-
-
-def _render_page(file_name: str, file_bytes: bytes, page_number: int) -> bytes:
-    try:
-        with financial_checks.open_document(file_bytes, file_name) as document:
-            if page_number < 1 or page_number > min(len(document), MAX_PREVIEW_PAGES):
-                raise HTTPException(status_code=404, detail="Page not found.")
-            page = document[page_number - 1]
-            scale = PREVIEW_WIDTH_PX / max(page.rect.width, 1)
-            return page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False).tobytes("png")
-    except ValueError as error:
-        raise HTTPException(status_code=415, detail=str(error)) from error
-
-
-@app.get("/api/intelligence/documents/{document_id}/preview")
-async def document_preview(document_id: UUID):
-    """Page count for the employee preview. Rendering stays on bank servers; nothing is sent elsewhere."""
-    file_name, file_bytes = await load_document_for_preview(document_id)
-    return {"pages": await run_in_threadpool(_page_count, file_name, file_bytes)}
-
-
-@app.get("/api/intelligence/documents/{document_id}/preview/{page_number}")
-async def document_preview_page(document_id: UUID, page_number: int):
-    file_name, file_bytes = await load_document_for_preview(document_id)
-    image = await run_in_threadpool(_render_page, file_name, file_bytes, page_number)
-    return Response(content=image, media_type="image/png", headers={"Cache-Control": "private, max-age=300"})
-
-
-@app.post("/api/intelligence/applications/{application_id}/financial-checks")
-async def run_financial_checks(application_id: UUID):
-    """Run local, deterministic checks over every bank statement and salary slip in an application.
-
-    No document content leaves this service. Each document gets one screening record with
-    row-level evidence, including findings that compare documents with each other.
-    """
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as client:
-        try:
-            listing = await client.get(f"{DOCUMENT_SERVICE_URL}/api/documents?applicationId={application_id}")
-        except httpx.RequestError as error:
-            raise HTTPException(status_code=502, detail="The document service is unavailable.") from error
-        if listing.status_code != 200:
-            raise HTTPException(status_code=502, detail="Unable to load the application's documents.")
-        documents = [
-            item for item in listing.json()
-            if item.get("documentType") in financial_checks.SUPPORTED_TYPES
-        ]
-        if not documents:
-            raise HTTPException(status_code=404, detail="No bank statements or salary slips have been uploaded for this application.")
-
-        inputs: list[financial_checks.DocumentInput] = []
-        for item in documents:
-            load_error = None
-            content = None
-            try:
-                response = await client.get(f"{DOCUMENT_SERVICE_URL}/api/documents/{item['id']}/content")
-                if response.status_code != 200:
-                    load_error = "The file could not be downloaded from the document service."
-                elif len(response.content) > MAX_DOCUMENT_BYTES:
-                    load_error = "The file exceeds the 10 MB limit."
-                else:
-                    content = response.content
-            except httpx.RequestError:
-                load_error = "The document service was unavailable while loading this file."
-            inputs.append(financial_checks.DocumentInput(
-                id=str(item["id"]),
-                document_type=item["documentType"],
-                file_name=item.get("fileName", ""),
-                content=content,
-                load_error=load_error,
-            ))
-
-        results = await run_in_threadpool(financial_checks.analyze_application, inputs, extract_ocr_words)
-
-        saved = []
-        for source, payload in results:
-            try:
-                audit_response = await client.post(f"{DOCUMENT_SERVICE_URL}/api/documents/{source.id}/screenings", json=payload)
-            except httpx.RequestError as error:
-                raise HTTPException(status_code=502, detail="The checks completed, but the results could not be saved.") from error
-            if audit_response.status_code != 201:
-                raise HTTPException(
-                    status_code=502,
-                    detail=f"The checks completed, but the result for {source.file_name} could not be saved.",
-                )
-            saved.append(audit_response.json())
-
-    return {
-        "applicationId": str(application_id),
-        "documentsAnalyzed": len(saved),
-        "documentsFlagged": sum(1 for item in saved if item.get("suspicious")),
-        "results": saved,
-    }
 
 
 @app.post("/api/intelligence/assessment")

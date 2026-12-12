@@ -1,13 +1,10 @@
 import base64
 import json as jsonlib
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
 import fitz
-import groq
-import httpx
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
@@ -28,7 +25,9 @@ class FakeAsyncClient:
     document_id = None
     document_type = "BANK_STATEMENTS"
     pdf_bytes = b""
+    model_request = None
     audit_request = None
+    provider_status = 200
 
     def __init__(self, timeout=None):
         pass
@@ -52,6 +51,23 @@ class FakeAsyncClient:
         return FakeResponse(404)
 
     async def post(self, url, headers=None, json=None):
+        if url == main.HF_CHAT_COMPLETIONS_URL:
+            type(self).model_request = json
+            if self.provider_status != 200:
+                return FakeResponse(self.provider_status, {"error": "provider error"})
+            return FakeResponse(200, {
+                "choices": [{
+                    "message": {
+                        "content": jsonlib.dumps({
+                            "suspicious": True,
+                            "severity": "MEDIUM",
+                            "findings": ["POSSIBLE_DUPLICATE_TRANSACTION"],
+                            "evidencePages": [1],
+                            "legibility": "CLEAR",
+                        })
+                    }
+                }]
+            })
         if url.endswith(f"/api/documents/{self.document_id}/screenings"):
             type(self).audit_request = json
             return FakeResponse(201, {
@@ -63,53 +79,16 @@ class FakeAsyncClient:
         return FakeResponse(404)
 
 
-class FakeGroqError(groq.APIStatusError):
-    def __init__(self, status_code):
-        request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
-        super().__init__("provider error", response=httpx.Response(status_code, request=request), body=None)
-
-
-class FakeGroqClient:
-    """Stands in for groq.AsyncGroq; records the request that would be sent to Groq."""
-    request = None
-    status = 200
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *args):
-        return None
-
-    @property
-    def chat(self):
-        return SimpleNamespace(completions=SimpleNamespace(create=self.create))
-
-    async def create(self, **kwargs):
-        type(self).request = kwargs
-        if self.status != 200:
-            raise FakeGroqError(self.status)
-        content = jsonlib.dumps({
-            "suspicious": True,
-            "severity": "MEDIUM",
-            "findings": ["POSSIBLE_DUPLICATE_TRANSACTION"],
-            "evidencePages": [1],
-            "legibility": "CLEAR",
-        })
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
-
-
 class DocumentScreeningTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(main.app)
         self.document_id = uuid4()
         FakeAsyncClient.document_id = self.document_id
         FakeAsyncClient.document_type = "BANK_STATEMENTS"
+        FakeAsyncClient.model_request = None
         FakeAsyncClient.audit_request = None
-        FakeGroqClient.request = None
-        FakeGroqClient.status = 200
-        main.GROQ_API_KEY = "test-key"
-        self.groq_patch = patch("main.get_groq_client", FakeGroqClient)
-        self.groq_patch.start()
+        FakeAsyncClient.provider_status = 200
+        main.HF_TOKEN = "test-token"
 
         with fitz.open() as document:
             page = document.new_page()
@@ -117,8 +96,7 @@ class DocumentScreeningTests(unittest.TestCase):
             FakeAsyncClient.pdf_bytes = document.tobytes()
 
     def tearDown(self):
-        self.groq_patch.stop()
-        main.GROQ_API_KEY = ""
+        main.HF_TOKEN = ""
 
     def test_only_bank_statements_and_salary_slips_can_be_screened(self):
         FakeAsyncClient.document_type = "PROPERTY_VALUATION"
@@ -126,7 +104,7 @@ class DocumentScreeningTests(unittest.TestCase):
             response = self.client.post(f"/api/intelligence/documents/{self.document_id}/screen")
 
         self.assertEqual(response.status_code, 400)
-        self.assertIsNone(FakeGroqClient.request)
+        self.assertIsNone(FakeAsyncClient.model_request)
 
     def test_sends_redacted_page_and_saves_human_review_suggestion(self):
         safe_page = base64.b64decode(
@@ -142,13 +120,9 @@ class DocumentScreeningTests(unittest.TestCase):
         self.assertTrue(response.json()["suspicious"])
         self.assertEqual(response.json()["severity"], "MEDIUM")
         self.assertTrue(FakeAsyncClient.audit_request["redactionApplied"])
-        self.assertNotIn("Borrower Name", str(FakeGroqClient.request))
-        self.assertNotIn(FakeAsyncClient.pdf_bytes, str(FakeGroqClient.request).encode())
-        self.assertEqual(FakeGroqClient.request["model"], main.GROQ_MODEL)
-        self.assertEqual(FakeGroqClient.request["response_format"], {"type": "json_object"})
-        self.assertEqual(FakeGroqClient.request["reasoning_effort"], "none")
-        self.assertEqual(FakeAsyncClient.audit_request["provider"], "Groq")
-        content = FakeGroqClient.request["messages"][1]["content"]
+        self.assertNotIn("Borrower Name", str(FakeAsyncClient.model_request))
+        self.assertNotIn(FakeAsyncClient.pdf_bytes, str(FakeAsyncClient.model_request).encode())
+        content = FakeAsyncClient.model_request["messages"][1]["content"]
         image_item = next(item for item in content if item.get("type") == "image_url")
         sent_image = image_item["image_url"]["url"].split(",", 1)[1]
         self.assertEqual(base64.b64decode(sent_image), safe_page)
@@ -177,7 +151,7 @@ class DocumentScreeningTests(unittest.TestCase):
         self.assertEqual(raised.exception.status_code, 503)
 
     def test_provider_http_error_is_visible_and_not_a_success_result(self):
-        FakeGroqClient.status = 429
+        FakeAsyncClient.provider_status = 429
         with (
             patch("main.httpx.AsyncClient", FakeAsyncClient),
             patch("main.render_redacted_financial_pages", return_value=([("image/png", b"redacted")], 1)),

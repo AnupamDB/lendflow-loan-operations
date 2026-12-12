@@ -111,10 +111,7 @@ public class DocumentController {
     }
 
     @GetMapping("/{id}/content")
-    public org.springframework.http.ResponseEntity<Resource> download(
-        @PathVariable UUID id,
-        @RequestParam(defaultValue = "false") boolean inline
-    ) throws IOException {
+    public org.springframework.http.ResponseEntity<Resource> download(@PathVariable UUID id) throws IOException {
         DocumentRecord document = repository.findById(id)
             .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Document not found"));
         Path file = uploadRoot.resolve(document.getObjectName()).normalize();
@@ -122,26 +119,13 @@ public class DocumentController {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Document file not found");
         }
         Resource resource = new UrlResource(file.toUri());
-        // Inline previews are served only as the three accepted upload types; nosniff stops the
-        // browser from reinterpreting a mislabeled file as something executable such as HTML.
-        MediaType previewType = previewMediaType(document.getFileName());
-        boolean servePreview = inline && previewType != null;
-        ContentDisposition disposition = (servePreview ? ContentDisposition.inline() : ContentDisposition.attachment())
-            .filename(document.getFileName(), StandardCharsets.UTF_8)
-            .build();
         return org.springframework.http.ResponseEntity.ok()
-            .header(HttpHeaders.CONTENT_DISPOSITION, disposition.toString())
-            .header("X-Content-Type-Options", "nosniff")
-            .contentType(servePreview ? previewType : MediaType.APPLICATION_OCTET_STREAM)
+            .header(
+                HttpHeaders.CONTENT_DISPOSITION,
+                ContentDisposition.attachment().filename(document.getFileName(), StandardCharsets.UTF_8).build().toString()
+            )
+            .contentType(MediaType.APPLICATION_OCTET_STREAM)
             .body(resource);
-    }
-
-    private static MediaType previewMediaType(String fileName) {
-        String lower = fileName.toLowerCase(java.util.Locale.ROOT);
-        if (lower.endsWith(".pdf")) return MediaType.APPLICATION_PDF;
-        if (lower.endsWith(".png")) return MediaType.IMAGE_PNG;
-        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return MediaType.IMAGE_JPEG;
-        return null;
     }
 
     @PatchMapping("/{id}/review")
@@ -197,33 +181,18 @@ public class DocumentController {
     ) {
         DocumentRecord document = get(id);
         if (!List.of("BANK_STATEMENTS", "SALARY_SLIPS").contains(document.getDocumentType())) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Only bank statements and salary slips can have screening results");
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Only bank statements and salary slips can have hosted screening results");
         }
-        String mode = request.analysisMode();
-        if (!List.of(DocumentScreeningEvent.MODE_HOSTED_REDACTED, DocumentScreeningEvent.MODE_LOCAL_RULES).contains(mode)) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unsupported analysis mode");
-        }
-        boolean localRules = DocumentScreeningEvent.MODE_LOCAL_RULES.equals(mode);
-        // Hosted screening sends derived content to a third party, so it must be redacted.
-        // Local rules never leave the platform and therefore need no redaction.
-        if (!localRules && !request.redactionApplied()) {
+        if (!request.redactionApplied()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Screening results require local redaction");
         }
-        if (!localRules && !request.evidenceDetails().isEmpty()) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Hosted screening results cannot include evidence values");
-        }
-        boolean pagesValid = localRules
-            ? request.totalPages() >= 0 && request.totalPages() <= 40 && request.pagesAnalyzed() == request.totalPages()
-            : request.totalPages() >= 1 && request.totalPages() <= 5 && request.pagesAnalyzed() == request.totalPages();
         if (!List.of("MATCH", "MISMATCH", "UNCERTAIN").contains(request.documentTypeMatch())
             || !List.of("CLEAR", "PARTIAL", "UNREADABLE").contains(request.legibility())
             || !List.of("READY_FOR_HUMAN_REVIEW", "REQUEST_BETTER_COPY", "MANUAL_REVIEW").contains(request.recommendation())
-            || !pagesValid
-            || (!localRules && request.evidencePages().size() > 5)
-            || (!localRules && request.findingCodes().size() > 6)) {
+            || request.totalPages() < 1 || request.totalPages() > 5
+            || request.pagesAnalyzed() != request.totalPages()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Screening result is invalid or incomplete");
         }
-        List<String> allowedFindings = localRules ? LOCAL_FINDING_CODES : HOSTED_FINDING_CODES;
         if (request.issueCodes().stream().anyMatch(code -> !List.of(
             "BLUR", "LOW_RESOLUTION", "CUT_OFF_CONTENT", "MISSING_PAGES", "WRONG_DOCUMENT_TYPE", "UNKNOWN", "NO_ISSUES"
         ).contains(code))) {
@@ -232,21 +201,14 @@ public class DocumentController {
         if (!List.of("NONE", "LOW", "MEDIUM", "HIGH").contains(request.severity())
             || request.suspicious() == "NONE".equals(request.severity())
             || request.suspicious() == request.findingCodes().contains("NO_SUSPICIOUS_INDICATORS")
-            || request.findingCodes().stream().anyMatch(code -> !allowedFindings.contains(code))
+            || request.findingCodes().stream().anyMatch(code -> !List.of(
+                "POSSIBLE_DUPLICATE_TRANSACTION", "IRREGULAR_INCOME_PATTERN", "UNEXPLAINED_LARGE_TRANSACTION",
+                "STATEMENT_PERIOD_GAP", "SALARY_AMOUNT_VARIATION", "PAYSLIP_ARITHMETIC_MISMATCH",
+                "INCONSISTENT_DOCUMENT_PERIOD", "UNCLEAR_OR_UNVERIFIABLE", "NO_SUSPICIOUS_INDICATORS"
+            ).contains(code))
             || request.findingCodes().isEmpty()
-            || request.evidencePages().stream().anyMatch(page -> page < 1 || page > request.totalPages())
-            || request.evidenceDetails().stream().anyMatch(detail -> !request.findingCodes().contains(detail.code())
-                || !List.of("LOW", "MEDIUM", "HIGH").contains(detail.severity())
-                || detail.pages().stream().anyMatch(page -> page < 1 || page > request.totalPages()))) {
+            || request.evidencePages().stream().anyMatch(page -> page < 1 || page > request.totalPages())) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Financial screening findings are invalid");
-        }
-        if (localRules) {
-            screeningEventRepository.findByDocumentIdOrderByCreatedAtDesc(id).stream()
-                .filter(DocumentScreeningEvent::isLocalRules)
-                .forEach(previous -> {
-                    previous.supersede();
-                    screeningEventRepository.save(previous);
-                });
         }
         return screeningEventRepository.save(new DocumentScreeningEvent(
             id,
@@ -262,23 +224,9 @@ public class DocumentController {
             request.suspicious(),
             request.severity(),
             request.findingCodes(),
-            request.evidencePages(),
-            mode,
-            request.evidenceDetails().stream()
-                .map(detail -> new DocumentScreeningEvent.EvidenceDetail(detail.code(), detail.severity(), detail.pages(), detail.message()))
-                .toList()
+            request.evidencePages()
         ));
     }
-
-    private static final List<String> HOSTED_FINDING_CODES = List.of(
-        "POSSIBLE_DUPLICATE_TRANSACTION", "IRREGULAR_INCOME_PATTERN", "UNEXPLAINED_LARGE_TRANSACTION",
-        "STATEMENT_PERIOD_GAP", "SALARY_AMOUNT_VARIATION", "PAYSLIP_ARITHMETIC_MISMATCH",
-        "INCONSISTENT_DOCUMENT_PERIOD", "UNCLEAR_OR_UNVERIFIABLE", "NO_SUSPICIOUS_INDICATORS"
-    );
-    private static final List<String> LOCAL_FINDING_CODES = java.util.stream.Stream.concat(
-        HOSTED_FINDING_CODES.stream(),
-        java.util.stream.Stream.of("BALANCE_MISMATCH", "SALARY_CREDIT_NOT_FOUND")
-    ).toList();
 
     @GetMapping("/{id}/screenings")
     public List<DocumentScreeningEvent> screenings(@PathVariable UUID id) {
@@ -291,8 +239,7 @@ public class DocumentController {
     @GetMapping("/screening-findings")
     public List<ScreeningFinding> screeningFindings() {
         return screeningEventRepository.findAllByOrderByCreatedAtDesc().stream()
-            .filter(event -> Boolean.TRUE.equals(event.getRedactionApplied()) || event.isLocalRules())
-            .filter(event -> !"SUPERSEDED".equals(event.getEmployeeReviewStatus()))
+            .filter(event -> Boolean.TRUE.equals(event.getRedactionApplied()))
             .map(event -> repository.findById(event.getDocumentId())
                 .filter(document -> List.of("BANK_STATEMENTS", "SALARY_SLIPS").contains(document.getDocumentType()))
                 .map(document -> new ScreeningFinding(document, event))
@@ -327,28 +274,14 @@ public class DocumentController {
         boolean redactionApplied,
         boolean suspicious,
         @NotBlank String severity,
-        @NotNull @Size(max = 12) List<@NotBlank String> findingCodes,
-        @NotNull @Size(max = 20) List<Integer> evidencePages,
+        @NotNull @Size(max = 6) List<@NotBlank String> findingCodes,
+        @NotNull @Size(max = 5) List<Integer> evidencePages,
         @NotBlank String documentTypeMatch,
         @NotBlank String legibility,
         @NotBlank String recommendation,
         @NotNull @Size(max = 7) List<@NotBlank String> issueCodes,
         int pagesAnalyzed,
-        int totalPages,
-        String analysisMode,
-        @Size(max = 25) List<@Valid EvidenceDetailRequest> evidenceDetails
-    ) {
-        public DocumentScreeningRequest {
-            if (analysisMode == null || analysisMode.isBlank()) analysisMode = DocumentScreeningEvent.MODE_HOSTED_REDACTED;
-            if (evidenceDetails == null) evidenceDetails = List.of();
-        }
-    }
-
-    public record EvidenceDetailRequest(
-        @NotBlank String code,
-        @NotBlank String severity,
-        @NotNull @Size(max = 20) List<Integer> pages,
-        @NotBlank @Size(max = 300) String message
+        int totalPages
     ) {}
 
     public record ScreeningFindingReviewRequest(
