@@ -23,7 +23,7 @@ Prerequisites:
 - Python 3.12+
 - The intelligence-service Python dependencies for local OCR/redaction (`pip install -r requirements.txt`)
 
-Start infrastructure:
+Start local infrastructure (the single Kafka broker is for development, not high availability):
 
 ```powershell
 docker compose up -d postgres kafka zookeeper minio
@@ -92,7 +92,15 @@ The employee portal supports home, personal, and business loan case files with t
 - Home loans: identity and income documents, property papers, and optional valuation.
 - Business loans: identity, bank statements, registration, financial statements, and GST returns where applicable.
 
-Each loan application is the case file: it groups the applicant and loan details, requested documents, reviews, issues, status updates, and history. Document uploads and employee review decisions automatically synchronize the application status: the case remains in `DOCUMENTS_PENDING` while required documents are missing or awaiting approval; it moves to `UNDER_REVIEW` when every required document is approved; and replacement/rejection requests raise `actionRequired`. Optional documents do not block progress. Automatic tracking never approves or rejects the loan. Employees can manually correct the status; that override remains until the state or version of a required document changes, at which point automatic tracking resumes. Final loan statuses (`APPROVED`/`REJECTED`) are never changed by document events.
+Each loan application is the case file: it groups the applicant and loan details, requested documents, reviews, issues, status updates, and history. Document uploads and employee review decisions automatically synchronize the application status: the case remains in `DOCUMENTS_PENDING` while required documents are missing or awaiting approval; it moves to `UNDER_REVIEW` when every required document is approved; and replacement/rejection requests raise `actionRequired`. Optional documents do not block progress. Automatic tracking never approves or rejects the loan. Employees can manually correct the status; that override remains until a required document's workflow state changes, at which point automatic tracking resumes. Final loan statuses (`APPROVED`/`REJECTED`) are never changed by document events.
+
+### Kafka document workflow
+
+Document service writes each workflow snapshot to its database outbox in the same transaction as the document upload or review. A scheduled publisher sends pending outbox rows to `loan.document.workflow.changed`; the application service consumes them and maintains a per-document versioned projection before recalculating the application status. The HTTP upload/review request does not wait for Kafka or the application service, so status changes are eventually consistent and catch up after an outage.
+
+The producer waits for broker acknowledgements (`acks=all`), enables idempotent publishing, and retries failed sends through the durable outbox with capped exponential backoff. The consumer disables auto-commit and commits each record only after successful processing. Failed records are retried with exponential backoff and then published to `loan.document.workflow.changed.DLT`; inspect and replay dead-letter records operationally after correcting their cause. Event payloads contain document IDs, types, statuses, and versions only—not filenames, applicant data, or file contents. Replays and duplicate delivery are safe: the application service merges each document independently by version.
+
+Both topics are created with three partitions. The included Docker Compose Kafka broker has replication factor one and no broker redundancy; it is suitable only for local development. Production requires a secured multi-broker Kafka cluster, replication and ISR settings matched to the cluster, monitoring/alerting for outbox age and DLT volume, and an operational DLT replay procedure. Set `KAFKA_BOOTSTRAP_SERVERS` when Kafka is not available at `localhost:9092`.
 
 Employees create an application on the applicant's behalf, upload documents, review each document, request a replacement with a reason, and manually correct status when needed. The activity feed identifies system, automatic, and employee updates. The queue, document state, and audit history refresh every 10 seconds. This MVP does not yet include case assignment, staff roles, or service-level tracking.
 
@@ -133,7 +141,6 @@ POST  /api/documents                         multipart: applicationId, documentT
 GET   /api/documents/{documentId}/content
 GET   /api/documents/{documentId}/reviews
 PATCH /api/documents/{documentId}/review     JSON: {"status":"NEEDS_REUPLOAD","issue":"Upload a clearer copy","reviewMode":"MANUAL_PRIVATE"}
-POST  /api/applications/{id}/document-workflow  document service sends the current document status snapshot
 PUT   /api/applications/{id}/status?status=UNDER_REVIEW&actionRequired=true&message=Please%20upload%20a%20clearer%20copy
 GET   /api/intelligence/document-screening/status
 POST  /api/intelligence/applications/{id}/financial-checks   local rules over all bank statements and salary slips

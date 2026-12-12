@@ -10,6 +10,7 @@
     <packaging>pom</packaging>
 
     <modules>
+        <module>loan-event-contract</module>
         <module>gateway-service</module>
         <module>application-service</module>
         <module>document-service</module>

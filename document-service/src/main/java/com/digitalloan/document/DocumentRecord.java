@@ -33,6 +33,8 @@ public class DocumentRecord {
     private String issue;
     @Column(nullable = false)
     private Instant uploadedAt;
+    @Column
+    private Long workflowVersion;
 
     protected DocumentRecord() {}
 
@@ -50,6 +52,7 @@ public class DocumentRecord {
     void initialize() {
         if (id == null) id = UUID.randomUUID();
         if (uploadedAt == null) uploadedAt = Instant.now();
+        if (workflowVersion == null) workflowVersion = 1L;
     }
 
     public UUID getId() { return id; }
@@ -64,6 +67,8 @@ public class DocumentRecord {
     public String getIssue() { return issue; }
     public void setIssue(String issue) { this.issue = issue; }
     public Instant getUploadedAt() { return uploadedAt; }
+    public long getWorkflowVersion() { return workflowVersion == null ? 1L : workflowVersion; }
+    public void advanceWorkflowVersion() { workflowVersion = getWorkflowVersion() + 1; }
     @JsonIgnore
     public String getObjectName() { return objectName; }
 }

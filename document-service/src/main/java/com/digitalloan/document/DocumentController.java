@@ -1,12 +1,10 @@
 package com.digitalloan.document;
 
+import com.digitalloan.events.DocumentWorkflowChangedEvent;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.web.client.RestClient;
-import org.springframework.web.client.RestClientException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.core.io.Resource;
@@ -36,24 +34,25 @@ public class DocumentController {
     private final DocumentReviewEventRepository reviewEventRepository;
     private final DocumentScreeningEventRepository screeningEventRepository;
     private final Path uploadRoot;
-    private final RestClient applicationServiceClient;
+    private final DocumentWorkflowOutboxService workflowOutboxService;
 
     public DocumentController(
         DocumentRepository repository,
         DocumentReviewEventRepository reviewEventRepository,
         DocumentScreeningEventRepository screeningEventRepository,
-        @Value("${documents.storage-path:uploads}") String storagePath,
-        @Value("${application-service.url:http://localhost:8081}") String applicationServiceUrl
+        DocumentWorkflowOutboxService workflowOutboxService,
+        @org.springframework.beans.factory.annotation.Value("${documents.storage-path:uploads}") String storagePath
     ) {
         this.repository = repository;
         this.reviewEventRepository = reviewEventRepository;
         this.screeningEventRepository = screeningEventRepository;
+        this.workflowOutboxService = workflowOutboxService;
         this.uploadRoot = Paths.get(storagePath).toAbsolutePath().normalize();
-        this.applicationServiceClient = RestClient.builder().baseUrl(applicationServiceUrl).build();
     }
 
     @PostMapping(consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     @ResponseStatus(HttpStatus.CREATED)
+    @Transactional
     public DocumentRecord upload(
         @RequestParam UUID applicationId,
         @RequestParam @NotBlank String documentType,
@@ -92,11 +91,11 @@ public class DocumentController {
         DocumentRecord saved;
         try {
             saved = repository.save(new DocumentRecord(applicationId, documentType, fileName, objectName, file.getSize()));
+            enqueueWorkflowSnapshot(applicationId, false);
         } catch (RuntimeException exception) {
             Files.deleteIfExists(target);
             throw exception;
         }
-        synchronizeApplicationWorkflow(applicationId);
         return saved;
     }
 
@@ -148,7 +147,7 @@ public class DocumentController {
     @PatchMapping("/{id}/review")
     @Transactional
     public DocumentRecord review(@PathVariable UUID id, @Valid @RequestBody DocumentReviewRequest request) {
-        DocumentRecord document = repository.findById(id)
+        DocumentRecord document = repository.findByIdForUpdate(id)
             .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Document not found"));
         if (!List.of("APPROVED", "NEEDS_REUPLOAD", "REJECTED").contains(request.status())) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Review status must be APPROVED, NEEDS_REUPLOAD, or REJECTED");
@@ -159,36 +158,28 @@ public class DocumentController {
         if (!"MANUAL_PRIVATE".equals(request.reviewMode())) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "AI document screening is not configured; use manual private review");
         }
+        String previousStatus = document.getStatus();
         document.setStatus(request.status());
         document.setIssue(request.issue());
         document.setReviewMode(request.reviewMode());
+        if (!previousStatus.equals(request.status())) document.advanceWorkflowVersion();
         DocumentRecord saved = repository.save(document);
         reviewEventRepository.save(new DocumentReviewEvent(saved.getId(), saved.getStatus(), saved.getIssue(), saved.getReviewMode()));
-        synchronizeApplicationWorkflow(saved.getApplicationId());
+        if (!previousStatus.equals(saved.getStatus())) enqueueWorkflowSnapshot(saved.getApplicationId(), false);
         return saved;
     }
 
-    private void synchronizeApplicationWorkflow(UUID applicationId) {
-        List<DocumentWorkflowItem> workflow = repository.findByApplicationIdOrderByUploadedAtAsc(applicationId).stream()
-            .map(document -> new DocumentWorkflowItem(document.getId(), document.getDocumentType(), document.getStatus()))
+    private void enqueueWorkflowSnapshot(UUID applicationId, boolean bootstrapSnapshot) {
+        List<DocumentWorkflowChangedEvent.DocumentWorkflowItem> workflow = repository.findByApplicationIdOrderByUploadedAtAsc(applicationId).stream()
+            .map(document -> new DocumentWorkflowChangedEvent.DocumentWorkflowItem(
+                document.getId(),
+                document.getDocumentType(),
+                document.getStatus(),
+                document.getWorkflowVersion()
+            ))
             .toList();
-        try {
-            applicationServiceClient.post()
-                .uri("/api/applications/{id}/document-workflow", applicationId)
-                .body(new DocumentWorkflowRequest(workflow))
-                .retrieve()
-                .toBodilessEntity();
-        } catch (RestClientException exception) {
-            throw new ResponseStatusException(
-                HttpStatus.BAD_GATEWAY,
-                "The document was saved, but automatic application tracking could not be updated. Retry after the application service is available.",
-                exception
-            );
-        }
+        workflowOutboxService.enqueueSnapshot(applicationId, workflow, bootstrapSnapshot);
     }
-
-    private record DocumentWorkflowItem(UUID documentId, String documentType, String status) {}
-    private record DocumentWorkflowRequest(List<DocumentWorkflowItem> documents) {}
 
     @GetMapping("/{id}/reviews")
     public List<DocumentReviewEvent> reviews(@PathVariable UUID id) {
